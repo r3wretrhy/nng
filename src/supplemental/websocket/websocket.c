@@ -2550,13 +2550,11 @@ ws_conn_cb(void *arg)
 
 	d = ws->dialer;
 	if ((rv = nni_aio_result(&ws->connaio)) != NNG_OK) {
-		nni_mtx_lock(&ws->mtx);
+		nni_mtx_lock(&d->mtx);
 		if ((uaio = ws->useraio) != NULL) {
 			ws->useraio = NULL;
 			nni_aio_finish_error(uaio, rv);
 		}
-		nni_mtx_unlock(&ws->mtx);
-		nni_mtx_lock(&d->mtx);
 		if (nni_list_node_active(&ws->node)) {
 			nni_list_remove(&d->wspend, ws);
 			ws->dialer = NULL;
@@ -2572,12 +2570,19 @@ ws_conn_cb(void *arg)
 	}
 
 	ws->http = nni_aio_get_output(&ws->connaio, 0);
-	nni_mtx_lock(&ws->mtx);
-	uaio = ws->useraio;
 	nni_aio_set_output(&ws->connaio, 0, NULL);
+	nni_mtx_lock(&d->mtx);
+	uaio = ws->useraio;
 	if (uaio == NULL) {
 		// This request was canceled for some reason.
-		nni_mtx_unlock(&ws->mtx);
+		if (nni_list_node_active(&ws->node)) {
+			nni_list_remove(&d->wspend, ws);
+			ws->dialer = NULL;
+			if (nni_list_empty(&d->wspend)) {
+				nni_cv_wake(&d->cv);
+			}
+		}
+		nni_mtx_unlock(&d->mtx);
 		ws_reap(ws);
 		return;
 	}
@@ -2621,12 +2626,20 @@ ws_conn_cb(void *arg)
 	}
 
 	nni_http_write_req(ws->http, &ws->httpaio);
-	nni_mtx_unlock(&ws->mtx);
+	nni_mtx_unlock(&d->mtx);
 	return;
 
 err:
+	ws->useraio = NULL;
+	if (nni_list_node_active(&ws->node)) {
+		nni_list_remove(&d->wspend, ws);
+		ws->dialer = NULL;
+		if (nni_list_empty(&d->wspend)) {
+			nni_cv_wake(&d->cv);
+		}
+	}
 	nni_aio_finish_error(uaio, rv);
-	nni_mtx_unlock(&ws->mtx);
+	nni_mtx_unlock(&d->mtx);
 	ws_reap(ws);
 }
 
@@ -2729,16 +2742,20 @@ ws_dialer_free(void *arg)
 static void
 ws_dial_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
-	nni_ws *ws = arg;
+	nni_ws_dialer *d = arg;
+	nni_ws        *ws;
 
-	nni_mtx_lock(&ws->mtx);
-	if (aio == ws->useraio) {
-		nni_aio_abort(&ws->connaio, rv);
-		nni_aio_abort(&ws->httpaio, rv);
-		ws->useraio = NULL;
-		nni_aio_finish_error(aio, rv);
+	nni_mtx_lock(&d->mtx);
+	NNI_LIST_FOREACH (&d->wspend, ws) {
+		if (aio == ws->useraio) {
+			nni_aio_abort(&ws->connaio, rv);
+			nni_aio_abort(&ws->httpaio, rv);
+			ws->useraio = NULL;
+			nni_aio_finish_error(aio, rv);
+			break;
+		}
 	}
-	nni_mtx_unlock(&ws->mtx);
+	nni_mtx_unlock(&d->mtx);
 }
 
 static void
@@ -2760,7 +2777,7 @@ ws_dialer_dial(void *arg, nni_aio *aio)
 		ws_reap(ws);
 		return;
 	}
-	if (!nni_aio_start(aio, ws_dial_cancel, ws)) {
+	if (!nni_aio_start(aio, ws_dial_cancel, d)) {
 		nni_mtx_unlock(&d->mtx);
 		ws_reap(ws);
 		return;
