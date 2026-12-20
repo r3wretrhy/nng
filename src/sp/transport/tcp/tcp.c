@@ -68,6 +68,15 @@ struct tcptran_ep {
 #endif
 };
 
+#ifdef NNG_TEST_LIB
+nni_aio *
+nni_tcp_test_conn_aio(void *arg)
+{
+	tcptran_ep *ep = arg;
+	return (&ep->connaio);
+}
+#endif
+
 static void tcptran_pipe_send_start(tcptran_pipe *);
 static void tcptran_pipe_recv_start(tcptran_pipe *);
 static void tcptran_pipe_send_cb(void *);
@@ -689,12 +698,14 @@ tcptran_accept_cb(void *arg)
 	nng_stream   *conn;
 
 	nni_mtx_lock(&ep->mtx);
-
+	// Stop can replace the result after the provider supplied a stream.
+	// Take ownership of that output even when completion reports an error.
+	conn = nni_aio_get_output(aio, 0);
+	nni_aio_set_output(aio, 0, NULL);
 	if ((rv = nni_aio_result(aio)) != NNG_OK) {
+		nng_stream_free(conn);
 		goto error;
 	}
-
-	conn = nni_aio_get_output(aio, 0);
 
 	if (ep->closed) {
 		nng_stream_free(conn);
@@ -747,11 +758,14 @@ tcptran_dial_cb(void *arg)
 	nng_stream   *conn;
 
 	nni_mtx_lock(&ep->mtx);
+	// Stop can replace the result after the provider supplied a stream.
+	// Take ownership of that output even when completion reports an error.
+	conn = nni_aio_get_output(aio, 0);
+	nni_aio_set_output(aio, 0, NULL);
 	if ((rv = nni_aio_result(aio)) != NNG_OK) {
+		nng_stream_free(conn);
 		goto error;
 	}
-
-	conn = nni_aio_get_output(aio, 0);
 
 	if (ep->closed) {
 		nng_stream_free(conn);
