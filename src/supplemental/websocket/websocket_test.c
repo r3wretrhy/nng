@@ -1121,6 +1121,107 @@ test_websocket_send_cancel_cleanup(void)
 	nng_aio_free(send);
 }
 
+typedef struct {
+	nng_stream_listener *listener;
+	bool                 stop;
+} test_dial_race_server;
+
+static void
+test_dial_race_server_run(void *arg)
+{
+	test_dial_race_server *s = arg;
+	nng_aio               *aio;
+
+	if (nng_aio_alloc(&aio, NULL, NULL) != NNG_OK) {
+		return;
+	}
+	while (!s->stop) {
+		nng_stream_listener_accept(s->listener, aio);
+		nng_aio_wait(aio);
+		if (nng_aio_result(aio) == NNG_OK) {
+			nng_stream *st = nng_aio_get_output(aio, 0);
+			if (st != NULL) {
+				nng_stream_free(st);
+			}
+		} else {
+			break;
+		}
+	}
+	nng_aio_free(aio);
+}
+
+typedef struct {
+	const char *url;
+	int         iters;
+} test_dial_race_client;
+
+static void
+test_dial_race_client_run(void *arg)
+{
+	test_dial_race_client *c = arg;
+
+	for (int i = 0; i < c->iters; i++) {
+		nng_stream_dialer *d   = NULL;
+		nng_aio           *aio = NULL;
+
+		if (nng_stream_dialer_alloc(&d, c->url) != NNG_OK) {
+			continue;
+		}
+		if (nng_aio_alloc(&aio, NULL, NULL) != NNG_OK) {
+			nng_stream_dialer_free(d);
+			continue;
+		}
+		nng_aio_set_timeout(aio, (i % 3) + 1);
+		nng_stream_dialer_dial(d, aio);
+		nng_aio_wait(aio);
+		if (nng_aio_result(aio) == NNG_OK) {
+			nng_stream *st = nng_aio_get_output(aio, 0);
+			if (st != NULL) {
+				nng_stream_free(st);
+			}
+		}
+		nng_aio_free(aio);
+		nng_stream_dialer_free(d);
+	}
+}
+
+static void
+test_websocket_dial_timeout_race(void)
+{
+	nng_stream_listener  *listener = NULL;
+	nng_thread           *server;
+	nng_thread           *clients[8];
+	test_dial_race_server s = { 0 };
+	test_dial_race_client c = { 0 };
+	char                  url[64];
+	int                   port = 0;
+
+	NUTS_PASS(nng_stream_listener_alloc(&listener, "ws://127.0.0.1:0/race"));
+	NUTS_PASS(nng_stream_listener_listen(listener));
+	NUTS_PASS(
+	    nng_stream_listener_get_int(listener, NNG_OPT_BOUND_PORT, &port));
+	(void) snprintf(url, sizeof(url), "ws://127.0.0.1:%d/race", port);
+
+	s.listener = listener;
+	NUTS_PASS(nng_thread_create(&server, test_dial_race_server_run, &s));
+
+	c.url   = url;
+	c.iters = 25;
+	for (int i = 0; i < 8; i++) {
+		NUTS_PASS(
+		    nng_thread_create(&clients[i], test_dial_race_client_run, &c));
+	}
+	for (int i = 0; i < 8; i++) {
+		nng_thread_destroy(clients[i]);
+	}
+
+	s.stop = true;
+	nng_stream_listener_close(listener);
+	nng_thread_destroy(server);
+	nng_stream_listener_free(listener);
+	nni_reap_sys_drain();
+}
+
 NUTS_TESTS = {
 	{ "websocket stream wildcard", test_websocket_wildcard },
 	{ "websocket conn properties", test_websocket_conn_props },
@@ -1144,5 +1245,6 @@ NUTS_TESTS = {
 	    test_websocket_listener_close_accept },
 	{ "websocket listener unaccepted upgrade",
 	    test_websocket_listener_unaccepted },
+	{ "websocket dial timeout race", test_websocket_dial_timeout_race },
 	{ NULL, NULL },
 };
