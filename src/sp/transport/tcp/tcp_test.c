@@ -10,7 +10,12 @@
 // found online at https://opensource.org/licenses/MIT.
 //
 
+#include "../../../core/nng_impl.h"
+#include "../../../core/sockimpl.h"
 #include "../../../testing/nuts.h"
+
+extern nni_aio *nni_tcp_test_conn_aio(void *);
+extern nni_aio *nni_tcp_dialer_test_conaio(void *);
 
 // TCP tests.
 
@@ -298,6 +303,96 @@ test_tcp_props_v6(void)
 	nuts_tran_msg_props("tcp6", check_props_v6);
 }
 
+
+typedef struct {
+	nng_stream stream;
+	int        freed;
+} tcp_test_stream;
+
+static void
+tcp_test_stream_free(void *arg)
+{
+	tcp_test_stream *stream = arg;
+	stream->freed++;
+}
+
+static void
+tcp_test_stream_noop(void *arg)
+{
+	NNI_ARG_UNUSED(arg);
+}
+
+static void
+tcp_test_stream_io(void *arg, nni_aio *aio)
+{
+	NNI_ARG_UNUSED(arg);
+	nni_aio_finish_error(aio, NNG_ENOTSUP);
+}
+
+static const nng_sockaddr *
+tcp_test_stream_addr(void *arg)
+{
+	static const nng_sockaddr addr = { 0 };
+	NNI_ARG_UNUSED(arg);
+	return (&addr);
+}
+
+static void
+test_tcp_canceled_conn_output(void)
+{
+	nng_socket         sock;
+	nng_listener       listener;
+	nng_dialer         dialer;
+	nni_listener      *l;
+	nni_dialer        *d;
+	nng_stream_dialer *sd;
+	char              *addr;
+	tcp_test_stream    accepted = { 0 };
+	tcp_test_stream    dialed   = { 0 };
+	tcp_test_stream    core_s   = { 0 };
+	const nng_stream   ops      = {
+		.s_free      = tcp_test_stream_free,
+		.s_close     = tcp_test_stream_noop,
+		.s_stop      = tcp_test_stream_noop,
+		.s_send      = tcp_test_stream_io,
+		.s_recv      = tcp_test_stream_io,
+		.s_self_addr = tcp_test_stream_addr,
+		.s_peer_addr = tcp_test_stream_addr,
+	};
+	accepted.stream = dialed.stream = core_s.stream = ops;
+
+	NUTS_ADDR(addr, "tcp");
+	NUTS_OPEN(sock);
+	NUTS_PASS(nng_listener_create(&listener, sock, addr));
+	NUTS_PASS(nng_dialer_create(&dialer, sock, addr));
+	NUTS_PASS(nni_listener_find(&l, (uint32_t) nng_listener_id(listener)));
+	NUTS_PASS(nni_dialer_find(&d, (uint32_t) nng_dialer_id(dialer)));
+	void            *endpoints[] = { l->l_data, d->d_data };
+	tcp_test_stream *streams[]   = { &accepted, &dialed };
+	for (size_t i = 0; i < NNI_NUM_ELEMENTS(endpoints); i++) {
+		nni_aio *aio = nni_tcp_test_conn_aio(endpoints[i]);
+		nni_aio_set_output(aio, 0, &streams[i]->stream);
+		nni_aio_finish_error(aio, NNG_ESTOPPED);
+		nni_aio_wait(aio);
+		NUTS_TRUE(streams[i]->freed == 1);
+		NUTS_NULL(nni_aio_get_output(aio, 0));
+	}
+	nni_listener_rele(l);
+	nni_dialer_rele(d);
+	NUTS_CLOSE(sock);
+
+	NUTS_PASS(nng_stream_dialer_alloc(&sd, addr));
+	{
+		nni_aio *aio = nni_tcp_dialer_test_conaio(sd);
+		nni_aio_set_output(aio, 0, &core_s.stream);
+		nni_aio_finish_error(aio, NNG_ECANCELED);
+		nni_aio_wait(aio);
+		NUTS_TRUE(core_s.freed == 1);
+		NUTS_NULL(nni_aio_get_output(aio, 0));
+	}
+	nng_stream_dialer_free(sd);
+}
+
 NUTS_DECLARE_TRAN_TESTS(tcp)
 NUTS_DECLARE_TRAN_TESTS(tcp6)
 
@@ -315,5 +410,6 @@ NUTS_TESTS = {
 	{ "tcp props v4", test_tcp_props_v4 },
 	NUTS_INSERT_TRAN_TESTS(tcp6),
 	{ "tcp props v6", test_tcp_props_v6 },
+	{ "tcp canceled connection output", test_tcp_canceled_conn_output },
 	{ NULL, NULL },
 };

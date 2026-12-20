@@ -32,6 +32,15 @@ typedef struct {
 	nni_resolv_item   resolv;
 } tcp_dialer;
 
+#ifdef NNG_TEST_LIB
+nni_aio *
+nni_tcp_dialer_test_conaio(void *arg)
+{
+	tcp_dialer *d = arg;
+	return (&d->conaio);
+}
+#endif
+
 static void
 tcp_dial_cancel(nni_aio *aio, void *arg, nng_err rv)
 {
@@ -103,26 +112,36 @@ tcp_dial_con_cb(void *arg)
 {
 	tcp_dialer *d = arg;
 	nng_aio    *aio;
+	nng_stream *conn;
 	nng_err     rv;
 
 	nni_mtx_lock(&d->mtx);
+	// Abort or stop can replace the result after the provider supplied a
+	// stream. Take ownership of that output even when completion reports
+	// an error.
+	conn = nni_aio_get_output(&d->conaio, 0);
+	nni_aio_set_output(&d->conaio, 0, NULL);
 	rv = nni_aio_result(&d->conaio);
 	if ((d->closed) || ((aio = nni_list_first(&d->conaios)) == NULL)) {
-		if (rv == NNG_OK) {
+		if (conn != NULL) {
 			// Make sure we discard the underlying connection.
-			nng_stream_close(nni_aio_get_output(&d->conaio, 0));
-			nng_stream_stop(nni_aio_get_output(&d->conaio, 0));
-			nng_stream_free(nni_aio_get_output(&d->conaio, 0));
-			nni_aio_set_output(&d->conaio, 0, NULL);
+			nng_stream_close(conn);
+			nng_stream_stop(conn);
+			nng_stream_free(conn);
 		}
 		nni_mtx_unlock(&d->mtx);
 		return;
 	}
 	nni_list_remove(&d->conaios, aio);
 	if (rv != NNG_OK) {
+		if (conn != NULL) {
+			nng_stream_close(conn);
+			nng_stream_stop(conn);
+			nng_stream_free(conn);
+		}
 		nni_aio_finish_error(aio, rv);
 	} else {
-		nni_aio_set_output(aio, 0, nni_aio_get_output(&d->conaio, 0));
+		nni_aio_set_output(aio, 0, conn);
 		nni_aio_finish(aio, 0, 0);
 	}
 
